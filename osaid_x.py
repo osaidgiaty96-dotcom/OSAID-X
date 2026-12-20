@@ -17,12 +17,14 @@ Usage
   python osaid_x.py --selftest     (internal test of every module)
 """
 
+import html
 import json
 import os
 import queue
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -31,7 +33,7 @@ from datetime import datetime
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-VERSION = "1.2"
+VERSION = "1.3"
 LOG_PATH = os.path.expanduser("~/.osaid_x_log.jsonl")
 W = 78  # interface width, fits an 80 column phone terminal
 
@@ -77,8 +79,26 @@ def pad(s, n):
     return s + " " * max(0, n - vis(s))
 
 
+SESSION = []
+REC = None
+
+
+def start_rec():
+    global REC
+    REC = []
+
+
+def end_rec(title):
+    global REC
+    if REC is not None:
+        SESSION.append({"time": datetime.now().strftime("%H:%M:%S"), "title": title, "lines": list(REC)})
+    REC = None
+
+
 def line(content=""):
     """سطر داخل البانيل، بعرض مضبوط وبحدود على الجنبين."""
+    if REC is not None:
+        REC.append(re.sub(r"\033\[[0-9;]*m", "", pad(content, W)).rstrip())
     out(G + "║" + R + pad(content, W) + G + "║" + R)
 
 
@@ -138,7 +158,7 @@ def table(headers, rows, widths):
     line("  " + sep("└", "┴", "┘"))
 
 
-def statusbar(hint="1-6 select   |   0 exit   |   Enter back"):
+def statusbar(hint="1-8 select   |   0 exit   |   Enter back"):
     out()
     out(BAR + " " + pad(hint, W) + " " + R)
 
@@ -721,7 +741,7 @@ def cmd_exif(path):
 
 
 # ── 5) OSINT username / phone ────────────────────────────────────────────────
-UA = "Mozilla/5.0 (Linux; Android 13) OSAID-X/1.2"
+UA = "Mozilla/5.0 (Linux; Android 13) OSAID-X/1.3"
 SITES = [
     ("GitHub", "https://api.github.com/users/{}"),
     ("GitLab", "https://gitlab.com/api/v4/users?username={}"),
@@ -807,6 +827,245 @@ def cmd_osint(q):
     return res
 
 
+# ── 7) Website security check ───────────────────────────────────────────────
+SEC_HEADERS = [
+    ("Strict-Transport-Security", "HSTS", 10,
+     "add header: Strict-Transport-Security: max-age=31536000; includeSubDomains"),
+    ("Content-Security-Policy", "CSP", 12,
+     "add a Content-Security-Policy, start with default-src 'self'"),
+    ("X-Frame-Options", "X-Frame-Options", 8,
+     "add header: X-Frame-Options: DENY (or CSP frame-ancestors 'none')"),
+    ("X-Content-Type-Options", "X-Content-Type-Options", 8,
+     "add header: X-Content-Type-Options: nosniff"),
+    ("Referrer-Policy", "Referrer-Policy", 7,
+     "add header: Referrer-Policy: strict-origin-when-cross-origin"),
+]
+
+
+def _norm_url(u):
+    u = (u or "").strip()
+    if not u:
+        return ""
+    if not re.match(r"^[a-z]+://", u, re.I):
+        u = "https://" + u
+    return u
+
+
+def _host_of(u):
+    return re.sub(r"^[a-z]+://", "", u, flags=re.I).split("/")[0].split(":")[0]
+
+
+def _http_get(u, timeout=10):
+    req = Request(u, headers={"User-Agent": UA})
+    try:
+        with urlopen(req, timeout=timeout) as r:
+            return r.status, dict(r.headers), r.read(200_000).decode("utf-8", "replace")
+    except HTTPError as e:
+        return e.code, dict(e.headers or {}), ""
+    except (URLError, OSError, ssl.SSLError):
+        return 0, {}, ""
+
+
+def score_site(d):
+    """d: https, tls, cert_ok, cert_days, headers(lowercased), port80, robots, sitemap."""
+    score = 0
+    f = []
+    if d.get("https"):
+        score += 20
+        f.append({"ok": True, "label": "HTTPS", "detail": "reachable (%s)" % (d.get("tls") or "TLS"), "fix": ""})
+    else:
+        f.append({"ok": False, "label": "HTTPS", "detail": d.get("cert_error") or "not reachable over HTTPS",
+                  "fix": "serve the site over HTTPS with a valid certificate"})
+    if d.get("cert_ok"):
+        score += 15
+        det = "valid certificate"
+        if d.get("cert_until"):
+            det += ", until %s" % d["cert_until"]
+        f.append({"ok": True, "label": "Certificate", "detail": det, "fix": ""})
+    else:
+        f.append({"ok": False, "label": "Certificate", "detail": d.get("cert_error") or "invalid or missing",
+                  "fix": "install a valid certificate (Let's Encrypt is free)"})
+    days = d.get("cert_days")
+    if days is not None:
+        if days > 30:
+            score += 5
+            f.append({"ok": True, "label": "Expiry", "detail": "%d days left" % days, "fix": ""})
+        else:
+            f.append({"ok": False, "label": "Expiry", "detail": "%d days left" % days,
+                      "fix": "renew the certificate now and turn on auto-renewal"})
+    hdrs = d.get("headers") or {}
+    for header, label, pts, fix in SEC_HEADERS:
+        if header.lower() in hdrs:
+            score += pts
+            f.append({"ok": True, "label": label, "detail": "present", "fix": ""})
+        else:
+            f.append({"ok": False, "label": label, "detail": "missing", "fix": fix})
+    p80 = d.get("port80")
+    if p80 in ("redirect", "closed"):
+        score += 5
+        det = "redirects to HTTPS" if p80 == "redirect" else "closed"
+        f.append({"ok": True, "label": "Port 80", "detail": det, "fix": ""})
+    else:
+        f.append({"ok": False, "label": "Port 80", "detail": "serves plain HTTP",
+                  "fix": "redirect every HTTP request to HTTPS"})
+    for key, label, fix in (("robots", "robots.txt", "add /robots.txt so crawlers know the rules"),
+                            ("sitemap", "sitemap.xml", "add /sitemap.xml so search engines find your pages")):
+        if d.get(key):
+            score += 5
+            f.append({"ok": True, "label": label, "detail": "found", "fix": ""})
+        else:
+            f.append({"ok": False, "label": label, "detail": "not found", "fix": fix})
+    return min(100, score), f
+
+
+def site_scan(url, timeout=10):
+    u = _norm_url(url)
+    host = _host_of(u)
+    d = {"host": host, "https": False, "tls": "", "cert_ok": False, "cert_until": "",
+         "cert_days": None, "cert_error": "", "headers": {}, "port80": "closed",
+         "robots": False, "sitemap": False}
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, 443), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ss:
+                d["tls"] = ss.version() or ""
+                cert = ss.getpeercert() or {}
+        d["https"] = True
+        d["cert_ok"] = True
+        na = cert.get("notAfter", "")
+        d["cert_until"] = na
+        if na:
+            try:
+                exp = datetime.strptime(na, "%b %d %H:%M:%S %Y %Z")
+                d["cert_days"] = (exp - datetime.utcnow()).days
+            except ValueError:
+                pass
+    except ssl.SSLCertVerificationError as e:
+        d["cert_error"] = e.verify_message or "certificate not trusted"
+    except (ssl.SSLError, OSError) as e:
+        d["cert_error"] = str(e)[:60]
+    status, hdrs, _ = _http_get("https://" + host + "/", timeout)
+    if status:
+        d["https"] = True
+        d["headers"] = {k.lower(): v for k, v in hdrs.items()}
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(4)
+    try:
+        if s.connect_ex((host, 80)) == 0:
+            st2, h2, _ = _http_get("http://" + host + "/", timeout)
+            loc = {k.lower(): v for k, v in h2.items()}.get("location", "")
+            d["port80"] = "redirect" if st2 in (301, 302, 307, 308) and "https" in loc.lower() else "open"
+    except OSError:
+        pass
+    finally:
+        s.close()
+    st3, _, body3 = _http_get("https://" + host + "/robots.txt", timeout)
+    d["robots"] = st3 == 200 and len(body3.strip()) > 0
+    st4, _, body4 = _http_get("https://" + host + "/sitemap.xml", timeout)
+    d["sitemap"] = st4 == 200 and len(body4.strip()) > 0
+    return d
+
+
+def wrap_text(s, width):
+    words, lines, cur = s.split(), [], ""
+    for w in words:
+        if len(cur) + len(w) + 1 > width:
+            if cur:
+                lines.append(cur)
+            cur = w
+        else:
+            cur = (cur + " " + w).strip()
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def cmd_site(url):
+    u = _norm_url(url)
+    if not u:
+        bad("nothing entered")
+        return None
+    host = _host_of(u)
+    info("checking %s ..." % host)
+    d = site_scan(u)
+    score, findings = score_site(d)
+    out()
+    rows = []
+    for f in findings:
+        mark = "%s+%s" % (G, R) if f["ok"] else "%s-%s" % (RED, R)
+        rows.append((mark, "%s%s%s" % (WHT, pad(f["label"], 22), R), "%s%s%s" % (GRY, f["detail"][:30], R)))
+    table(["", "CHECK", "RESULT"], rows, [2, 22, 30])
+    fixes = [f for f in findings if not f["ok"] and f["fix"]]
+    if fixes:
+        out()
+        info("how to fix")
+        for f in fixes:
+            for i, ln in enumerate(wrap_text("%s: %s" % (f["label"], f["fix"]), W - 8)):
+                body(("  %s- %s" % (YEL, ln)) if i == 0 else ("    " + ln))
+    out()
+    color = G if score >= 80 else (YEL if score >= 50 else RED)
+    body("  %s%sSCORE %d/100%s" % (color, B, score, R))
+    return {"host": host, "score": score, "findings": findings}
+
+
+# ── 8) Export report ────────────────────────────────────────────────────────
+REPORT_TEMPLATE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OSAID-X report</title>
+<style>
+  :root { color-scheme: dark; }
+  body { background:#050805; color:#c8ffd0; font-family:"DejaVu Sans Mono",ui-monospace,monospace;
+         margin:0; padding:24px; line-height:1.5; }
+  header { border:1px solid #00ff41; border-radius:8px; padding:16px 18px; margin-bottom:22px; }
+  h1 { margin:0 0 6px; font-size:20px; color:#00ff41; letter-spacing:1px; }
+  .meta { color:#7ea887; font-size:12px; }
+  .warn { color:#ffd166; margin-top:10px; font-size:13px; }
+  section { border:1px solid #123d1c; border-radius:8px; margin-bottom:16px; padding:12px 14px; background:#08120a; }
+  h2 { font-size:14px; color:#00ff41; margin:0 0 8px; font-weight:600; }
+  h2 .t { color:#5f8a68; font-weight:400; font-size:12px; float:right; }
+  pre { margin:0; white-space:pre-wrap; word-wrap:break-word; font-size:12.5px; color:#bff7c9; }
+  footer { color:#4e6b55; font-size:11px; margin-top:24px; }
+</style></head><body>
+<header>
+  <h1>OSAID-X &middot; security report</h1>
+  <div class="meta">generated %(date)s &middot; host %(host)s &middot; %(n)s section(s) &middot; v%(version)s</div>
+  <div class="warn">Read-only recon. Use only on devices and networks you own.</div>
+</header>
+%(sections)s
+<footer>OSAID-X &middot; Termux &middot; every action in this session is listed above.</footer>
+</body></html>
+"""
+
+
+def default_report_path():
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = "osaid-x-report-%s.html" % stamp
+    if os.path.isdir("/sdcard/Download"):
+        return "/sdcard/Download/" + name
+    return os.path.expanduser("~/" + name)
+
+
+def export_report(path=None):
+    if not SESSION:
+        return None
+    path = os.path.expanduser(path or default_report_path())
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    parts = []
+    for sec in SESSION:
+        body_txt = html.escape("\n".join(sec["lines"]))
+        parts.append('<section><h2>%s <span class="t">%s</span></h2><pre>%s</pre></section>'
+                     % (html.escape(sec["title"]), html.escape(sec["time"]), body_txt))
+    doc = REPORT_TEMPLATE % {"date": stamp, "host": local_ip(), "sections": "\n".join(parts),
+                             "n": len(SESSION), "version": VERSION}
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(doc)
+    return path
+
+
 # ── Menu ─────────────────────────────────────────────────────────────────────
 MENU = [
     ("1", "IP / DNS / WHOIS",
@@ -821,6 +1080,10 @@ MENU = [
      "Check a username on public sites, or parse a phone number."),
     ("6", "Command log",
      "Local history of everything you ran inside this tool."),
+    ("7", "Website security check",
+     "Score a site out of 100: HTTPS, certificate, headers, ports, robots."),
+    ("8", "Export report (HTML)",
+     "Write this session's results to a dark HTML file you can open or send."),
     ("0", "Exit", ""),
 ]
 
@@ -865,11 +1128,14 @@ def main():
             t = ask("domain or IP", "example.com")
             if t:
                 log_action("ip_dns", t)
+                start_rec()
                 frame_top("RESULT")
                 cmd_ip_dns(t)
                 frame_bottom()
-            statusbar()
-            pause()
+                finish("IP / DNS / WHOIS - " + t)
+            else:
+                statusbar()
+                pause()
         elif ch == "2":
             frame_top("PORT SCAN", "only for hosts you own")
             frame_bottom()
@@ -886,44 +1152,51 @@ def main():
                     continue
             spec = ask("ports (common / 1-1024)", "common")
             log_action("ports", h, spec)
+            start_rec()
             frame_top("RESULT")
             cmd_ports(h, spec)
             frame_bottom()
-            statusbar()
-            pause()
+            finish("Port scan - " + h)
         elif ch == "3":
+            start_rec()
             frame_top("LOCAL NETWORK SCAN", "only the network you are on")
             log_action("lan", local_ip())
             cmd_lan()
             frame_bottom()
-            statusbar()
-            pause()
+            finish("Local network scan")
         elif ch == "4":
             frame_top("EXIF FROM IMAGE", "only your own photos")
             frame_bottom()
             p = ask("image path", "/sdcard/DCIM/Camera/")
             if p:
                 log_action("exif", p)
+                start_rec()
                 frame_top("RESULT")
                 try:
                     cmd_exif(p)
                 except (ValueError, OSError) as e:
                     bad(str(e))
                 frame_bottom()
-            statusbar()
-            pause()
+                finish("EXIF - " + p)
+            else:
+                statusbar()
+                pause()
         elif ch == "5":
             frame_top("OSINT USERNAME / PHONE", "public information only")
             frame_bottom()
             q = ask("username or phone number")
             if q:
                 log_action("osint", q)
+                start_rec()
                 frame_top("RESULT")
                 cmd_osint(q)
                 frame_bottom()
-            statusbar()
-            pause()
+                finish("OSINT - " + q)
+            else:
+                statusbar()
+                pause()
         elif ch == "6":
+            start_rec()
             frame_top("COMMAND LOG", f"{LOG_PATH}")
             rows = read_log()
             if not rows:
@@ -940,6 +1213,7 @@ def main():
                 body()
                 info(f"total entries: {len(rows)}")
             frame_bottom()
+            end_rec("Command log")
             note(GRY + "  clear the log? type yes at the prompt, or just Enter to keep it" + R)
             if ask("clear log (yes/no)", "no").lower() in ("yes", "y"):
                 try:
@@ -949,12 +1223,53 @@ def main():
                     out("  " + RED + f"[-] {e}" + R)
             statusbar()
             pause()
+        elif ch == "7":
+            frame_top("WEBSITE SECURITY CHECK", "score a site you own or manage")
+            frame_bottom()
+            u = ask("site URL or domain", "example.com")
+            if u:
+                log_action("site", u)
+                start_rec()
+                frame_top("RESULT")
+                try:
+                    cmd_site(u)
+                except (ValueError, OSError) as e:
+                    bad(str(e))
+                frame_bottom()
+                finish("Website check - " + u)
+            else:
+                statusbar()
+                pause()
+        elif ch == "8":
+            frame_top("EXPORT REPORT", "this session only, saved on your phone")
+            body(f"  sections recorded: {len(SESSION)}")
+            frame_bottom()
+            if not SESSION:
+                note(YEL + "  [!] nothing to export yet - run a check first" + R)
+            else:
+                p = ask("output path", default_report_path())
+                if p:
+                    try:
+                        path = export_report(p)
+                        log_action("export", path)
+                        note(G + f"  [+] report written: {path}" + R)
+                        note(GRY + "      open it in a browser, or send it to anyone." + R)
+                    except OSError as e:
+                        note(RED + f"  [-] {e}" + R)
+            statusbar()
+            pause()
         else:
             frame_top("ERROR")
             bad("no such option")
             frame_bottom()
             statusbar()
             pause()
+
+
+def finish(title):
+    end_rec(title)
+    statusbar()
+    pause()
 
 
 # ── Self test ────────────────────────────────────────────────────────────────
@@ -970,7 +1285,7 @@ def _selftest():
             out(f"  {RED}FAIL{R}  {name}: {type(e).__name__}: {e}")
 
     def t_menu():
-        assert len(MENU) == 7
+        assert len(MENU) == 9
 
     def t_table():
         table(["A", "B"], [("1", "2")], [4, 4])
@@ -1025,6 +1340,28 @@ def _selftest():
     def t_net_osint():
         check_username("osaidgiaty96-dotcom")
 
+    def t_score():
+        full = {"https": True, "tls": "TLSv1.3", "cert_ok": True, "cert_days": 90,
+                "headers": {"strict-transport-security": "x", "content-security-policy": "x",
+                            "x-frame-options": "x", "x-content-type-options": "x",
+                            "referrer-policy": "x"},
+                "port80": "redirect", "robots": True, "sitemap": True}
+        sc, _ = score_site(full)
+        assert sc == 100, sc
+        empty = {"https": False, "cert_ok": False, "cert_days": 3, "headers": {},
+                 "port80": "open", "robots": False, "sitemap": False}
+        sc2, _ = score_site(empty)
+        assert sc2 == 0, sc2
+
+    def t_report():
+        start_rec()
+        body("hello report")
+        end_rec("test section")
+        p = export_report("/tmp/osaid_x_report_test.html")
+        assert p and os.path.getsize(p) > 300, p
+        txt = open(p, encoding="utf-8").read()
+        assert "hello report" in txt and "OSAID-X" in txt
+
     step("menu", t_menu)
     step("table", t_table)
     step("log", t_log)
@@ -1033,6 +1370,8 @@ def _selftest():
     step("dns", t_dns)
     step("whois", t_whois)
     step("exif reader", t_exif)
+    step("site scoring", t_score)
+    step("html report", t_report)
     step("phone parsing", t_osint)
     step("network osint", t_net_osint)
     out()

@@ -24,10 +24,14 @@
 | 4 | EXIF من صورة | كيقرا Make / Model / DateTime / GPS من صورة فالهاتف، وكيعطي رابط الخريطة إلا كانت فيها إحداثيات. |
 | 5 | OSINT على يوزر / رقم | كيشوف واش يوزر كاين فـ GitHub / GitLab / Reddit / Telegram، وكيفكك صيغة الرقم (E164 + الدولة). ما كيقلبش فحسابات الناس. |
 | 6 | سجل الأوامر | كل عملية كتتسجل فـ `~/.osaid_x_log.jsonl`، كيبين آخر العمليات، وكيقدر يمسحهم. |
+| 7 | فحص أمان موقع | كتكتب URL وكيعطيك نقطة من 100: HTTPS، شهادة SSL وصلاحيتها، الهيدرات الأمنية (HSTS، CSP، X-Frame-Options، X-Content-Type-Options، Referrer-Policy)، البورتات، و robots.txt / sitemap.xml — مع سطر إصلاح لكل حاجة ناقصة. |
+| 8 | تصدير تقرير | كيكتب نتائج الجلسة فملف HTML نضيف بنفس ستايل الواجهة (كحل وأخضر)، تقدر تحلو فالمتصفح ولا تصيفطو لأي واحد. |
 
 ![فحص البورتات](shots/02-portscan.png)
 
 ![فحص الشبكة المحلية](shots/03-lan.png)
+
+![فحص أمان موقع](shots/04-site-check.png)
 
 ---
 
@@ -85,6 +89,8 @@ A terminal security toolkit for **Termux** on Android. Pure Python 3, no third-p
 4. **EXIF from image** — camera make/model, timestamps and GPS coordinates from your own photos, with a map link when coordinates exist.
 5. **OSINT username / phone** — public presence of a username on GitHub, GitLab, Reddit and Telegram; phone number format and country. It does not look up other people's accounts.
 6. **Command log** — every action is written to `~/.osaid_x_log.jsonl`, viewable and clearable from the menu.
+7. **Website security check** — type a URL and get a score out of 100: HTTPS and TLS, certificate validity and days left, the five security headers, what port 80 does, and whether `robots.txt` / `sitemap.xml` exist. Every missing item comes with the exact header or file to add.
+8. **Export report** — writes this session's results to a self-contained dark HTML file, ready to open in a browser or send to anyone.
 
 ### Install
 
@@ -99,7 +105,8 @@ Optional: `pkg install nmap -y`
 
 - Interface is English on purpose: Termux does not shape Arabic correctly in the terminal.
 - 80-column friendly, 256-color, black and green.
-- Tested with `python osaid_x.py --selftest` on Python 3.10.
+- Tested with `python osaid_x.py --selftest` on Python 3.10 (12 checks, all green).
+- The website check is read-only: one HTTPS request, a certificate read, a port 80 probe and two file lookups. It changes nothing on the site.
 
 ---
 
